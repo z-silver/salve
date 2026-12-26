@@ -86,26 +86,30 @@
 
      (: parse:whitespace (-> Offset Offset))
      (define (parse:whitespace offset)
+       (define (skip-line offset)
+         (if (= full-length offset)
+           offset
+           (match-char offset
+             ((or 10 13) #;(#\newline #\return)
+              (parse:whitespace (add1 offset)))
+             (_ (skip-line (add1 offset))))))
        (if (= offset full-length)
          offset
          (match-char offset
            ((or 9 10 13 32 44) #;(#\tab #\newline #\return #\space #\,)
             (parse:whitespace (add1 offset)))
            (59 #;#\;
-             (let loop [(offset : Offset (add1 offset))]
-               (cond
-                 ((= full-length offset) offset)
-                 ((= (char->integer #\newline) (bytes-ref full-subject offset))
-                  (parse:whitespace (add1 offset)))
-                 ((= (char->integer #\return) (bytes-ref full-subject offset))
-                  (parse:whitespace (add1 offset)))
-                 (else (loop (add1 offset))))))
+             (skip-line (add1 offset)))
            (35 #;#\#
              #:do [(define next-offset (add1 offset))]
-             #:when (and (< next-offset full-length)
-                      (= (char->integer #\;) (bytes-ref full-subject next-offset)))
-             (let-values [([offset _] (parse:expr (parse:whitespace (add1 next-offset))))]
-               offset))
+             #:when (< next-offset full-length)
+             (match-char next-offset
+               (59 #;#\;
+                 (let-values [([offset _] (parse:expr (parse:whitespace (add1 next-offset))))]
+                   offset))
+               (33 #;#\!
+                 (skip-line (add1 next-offset)))
+               (_ offset)))
            (_ offset))))
 
      (: parse:treelist (-> Offset (Values Offset (TreeListof Any))))
