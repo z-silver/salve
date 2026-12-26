@@ -86,6 +86,7 @@
 
      (: parse:whitespace (-> Offset Offset))
      (define (parse:whitespace offset)
+       (: skip-line (-> Offset Offset))
        (define (skip-line offset)
          (if (= full-length offset)
            offset
