@@ -8,7 +8,7 @@
 (require racket/treelist racket/match racket/port racket/set)
 
 (require/typed racket/set
-  (setalw (-> (Setof Any))))
+  (setalw (-> (Setof SalValue))))
 
 (struct exn:fail:sal-failure exn:fail [] #:transparent)
 
@@ -18,7 +18,7 @@
 
 (struct sal-str [(seq : (TreeListof Byte))] #:transparent #:type-name SalStr)
 
-(struct sal-sym [(value : Any)] #:transparent #:type-name SalSym)
+(struct sal-sym [(value : SalValue)] #:transparent #:type-name SalSym)
 
 (struct sal-word [(input-arity : Exact-Nonnegative-Integer)
                   (output-arity : Exact-Nonnegative-Integer)]
@@ -26,14 +26,19 @@
 
 (struct sal-combiner [(wrap : Exact-Nonnegative-Integer)
                       (word : SalWord)
-                      (fn : (-> (TreeListof Any) (Immutable-HashTable Any Any) Any))]
+                      (fn : (-> (TreeListof SalValue) (Immutable-HashTable SalValue SalValue) SalValue))]
   #:transparent #:type-name SalCombiner)
 
-(: sal-eval (-> Any (Immutable-HashTable Any Any) Any))
+(define-type SalValue (U SalStr SalSym SalWord SalCombiner Exact-Rational
+                                (TreeListof SalValue)
+                                (Setof SalValue)
+                                (Immutable-HashTable SalValue SalValue)))
+
+(: sal-eval (-> SalValue (Immutable-HashTable SalValue SalValue) SalValue))
 (define (sal-eval v env)
-  (let loop [(v : Any v)
-             (env : (Immutable-HashTable Any Any) env)
-             (n : Exact-Positive-Integer 1)]
+  (let loop : SalValue [(v : SalValue v)
+                        (env : (Immutable-HashTable SalValue SalValue) env)
+                        (n : Exact-Positive-Integer 1)]
     (define-syntax-rule (maybe-loop expr)
       (if (< 1 n)
         (loop expr env (sub1 n))
@@ -44,29 +49,32 @@
       ((sal-sym (? treelist? combination))
        (when (treelist-empty? combination)
          (fail))
-       (match (treelist-first combination)
-         [(? sal-str?) v]
-         [head
-          (match (sal-eval head env)
+       (define head (treelist-first combination))
+       (if (sal-str? head)
+         v
+         (match (sal-eval head env)
            [(? sal-str? tag) (sal-sym (treelist-set combination 0 tag))]
            [(sal-combiner wrap _ impl)
             (define operands (treelist-rest combination))
             (define args
               (if (<= wrap 0)
                 operands
-                (treelist-map operands
-                              (lambda [operand] (loop operand env wrap)))))
+                (treelist-map operands (lambda [(operand : SalValue)]
+                                         (loop operand env wrap)))))
             (maybe-loop (impl args env))]
-           [_ (fail)])]))
+           [_ (fail)])))
       ((sal-sym (? hash? (? immutable? dict-template)))
-       (hash-map/copy dict-template
-                      (lambda (key value) (values key (sal-eval value env)))
-                      #:kind 'immutable))
+       (assert ((inst hash-map/copy SalValue SalValue SalValue SalValue)
+                dict-template
+                (lambda [(key : SalValue) (value : SalValue)] : (Values SalValue SalValue)
+                 (values key (sal-eval value env)))
+                #:kind 'immutable)
+               immutable?))
       ((sal-sym _) (fail))
       (self-evaluating self-evaluating))))
 
-(: sal-read (case-> (-> Any)
-                    (Input-Port -> Any)))
+(: sal-read (case-> (-> SalValue)
+                    (Input-Port -> SalValue)))
 (define sal-read
   (case-lambda
     [[] (sal-read (current-input-port))]
@@ -77,12 +85,20 @@
      (: full-length Offset)
      (define full-length (bytes-length full-subject))
 
+     (: ascii-text? (-> Byte Boolean : (Refine (c : Positive-Byte)
+                                         (or (= c #x0a)
+                                             (and (<= #x20 c) (< c #x7f))))))
+     (define (ascii-text? c)
+       (or (= c #x0a)
+           (and (<= #x20 c) (< c #x7f))))
+
      (define-syntax-rule (match-char offset clauses ...)
        (begin
          (unless (< offset full-length)
            (fail))
          (match (bytes-ref full-subject offset)
-           clauses ...)))
+           ((? ascii-text? c) (match c clauses ...))
+           (_ (fail)))))
 
      (: parse:whitespace (-> Offset Offset))
      (define (parse:whitespace offset)
@@ -91,13 +107,13 @@
          (if (= full-length offset)
            offset
            (match-char offset
-             ((or 10 13) #;(#\newline #\return)
+             (#xa #;#\newline
               (parse:whitespace (add1 offset)))
              (_ (skip-line (add1 offset))))))
        (if (= offset full-length)
          offset
          (match-char offset
-           ((or 9 10 13 32 44) #;(#\tab #\newline #\return #\space #\,)
+           ((or #xa #x20 #x2c) #;(#\newline #\space #\,)
             (parse:whitespace (add1 offset)))
            (59 #;#\;
              (skip-line (add1 offset)))
@@ -113,10 +129,10 @@
                (_ offset)))
            (_ offset))))
 
-     (: parse:treelist (-> Offset (Values Offset (TreeListof Any))))
+     (: parse:treelist (-> Offset (Values Offset (TreeListof SalValue))))
      (define (parse:treelist offset)
        (let loop [(offset : Offset (parse:whitespace offset))
-                  (capture (treelist))]
+                  (capture : (TreeListof SalValue) (treelist))]
          (match-char offset
            (93 #;#\]
             (values (parse:whitespace (add1 offset)) capture))
@@ -124,10 +140,10 @@
             (let-values [([offset value] (parse:expr offset))]
               (loop offset (treelist-add capture value)))))))
 
-     (: parse:dictionary (-> Offset (Values Offset (Immutable-HashTable Any Any))))
+     (: parse:dictionary (-> Offset (Values Offset (Immutable-HashTable SalValue SalValue))))
      (define (parse:dictionary offset)
        (let loop [(offset : Offset (parse:whitespace offset))
-                  (capture : (Immutable-HashTable Any Any) #hashalw())]
+                  (capture : (Immutable-HashTable SalValue SalValue) #hashalw())]
          (match-char offset
            (125 #;#\}
             (values (parse:whitespace (add1 offset)) capture))
@@ -138,7 +154,7 @@
                 (fail))
               (loop offset (hash-set capture key val)))))))
 
-     (: parse:set (-> Offset (Values Offset (Setof Any))))
+     (: parse:set (-> Offset (Values Offset (Setof SalValue))))
      (define (parse:set offset)
        (let loop [(offset : Offset (parse:whitespace offset))
                   (capture (setalw))]
@@ -197,7 +213,7 @@
             (values offset (- n))))
          (_ (digit-run offset))))
 
-     (: parse:hash (-> Offset (Values Offset Any)))
+     (: parse:hash (-> Offset (Values Offset SalValue)))
      (define (parse:hash offset)
        (match-char offset
          (123 #;#\{
@@ -205,7 +221,7 @@
          ((or 43 45 (? decimal-digit?)) #;(#\+ #\- decimal-digit?)
           (parse:decimal offset))))
 
-     (: parse:expr (-> Offset (Values Offset Any)))
+     (: parse:expr (-> Offset (Values Offset SalValue)))
      (define (parse:expr offset)
        (match-char offset
          (91 #;#\[
@@ -218,7 +234,12 @@
           (values next-offset (sal-sym value)))
          (35 #;#\#
           (parse:hash (add1 offset)))
-         ((or 39 96) #;(#\' #\`)
+         (58 #;#\:
+          (fail))
+         (34 #;#\"
+          (fail))
+         ((or 33 36 37 38 42 43 45 47 60 61 62 63 64
+              (? decimal-digit?)) #;(#\' #\`)
           (fail))))
 
      (let-values [([offset value] (parse:expr (parse:whitespace 0)))]
