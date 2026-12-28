@@ -79,280 +79,227 @@
   (case-lambda
     [[] (sal-read (current-input-port))]
     [[in]
-     (define-type Offset Exact-Nonnegative-Integer)
-     (define full-subject (bytes->immutable-bytes (port->bytes in)))
+     (: continues? (case-> (-> Boolean)
+                           (Natural -> Boolean)))
+     (define continues? (case-lambda
+                         ([] (continues? 0))
+                         ([n] (not (eof-object? (peek-char in n))))))
 
-     (: full-length Offset)
-     (define full-length (bytes-length full-subject))
+     (: char-valid? (-> Char Boolean))
+     (define (char-valid? c)
+       (if (char-iso-control? c)
+         (char=? #\newline c)
+         (char<? c #\rubout)
+         ;; TODO: Unicode
+         #;
+         (and (not (char=? #\u2028 c))
+              (not (char=? #\u2029 c))
+              (not (char=? #\ufeff c))
+              (not (char=? #\ufffd c)))))
 
-     (: ascii-text? (-> Natural Boolean : (Refine (c : Positive-Byte)
-                                            (or (= c #x0a)
-                                                (and (<= #x20 c) (< c #x7f))))))
-     (define (ascii-text? c)
-       (or (= c #x0a)
-           (and (<= #x20 c) (< c #x7f))))
-
-     (define-syntax-rule (match-char offset clauses ...)
-       (begin
-         (unless (< offset full-length)
-           (fail))
-         (match (bytes-ref full-subject offset)
-           ((? ascii-text? c) (match c clauses ...))
-           (_ (fail)))))
-
-     (: parse:whitespace (-> Offset Offset))
-     (define (parse:whitespace offset)
-       (: skip-line (-> Offset Offset))
-       (define (skip-line offset)
-         (if (= full-length offset)
-           offset
-           (match-char offset
-             (#xa #;#\newline
-              (parse:whitespace (add1 offset)))
-             (_ (skip-line (add1 offset))))))
-       (if (= offset full-length)
-         offset
-         (match-char offset
-           ((or #xa #x20 #x2c) #;(#\newline #\space #\,)
-            (parse:whitespace (add1 offset)))
-           (59 #;#\;
-             (skip-line (add1 offset)))
-           (35 #;#\#
-             #:do [(define next-offset (add1 offset))]
-             #:when (< next-offset full-length)
-             (match-char next-offset
-               (59 #;#\;
-                 (let-values [([offset _] (parse:expr (parse:whitespace (add1 next-offset))))]
-                   offset))
-               (33 #;#\!
-                 (skip-line (add1 next-offset)))
-               (_ offset)))
-           (_ offset))))
-
-     (: parse:treelist (-> Offset (Values Offset (TreeListof SalValue))))
-     (define (parse:treelist offset)
-       (let loop [(offset : Offset (parse:whitespace offset))
-                  (capture : (TreeListof SalValue) (treelist))]
-         (match-char offset
-           (93 #;#\]
-            (values (parse:whitespace (add1 offset)) capture))
-           (_
-            (let-values [([offset value] (parse:expr offset))]
-              (loop offset (treelist-add capture value)))))))
-
-     (: parse:dictionary (-> Offset (Values Offset (Immutable-HashTable SalValue SalValue))))
-     (define (parse:dictionary offset)
-       (let loop [(offset : Offset (parse:whitespace offset))
-                  (capture : (Immutable-HashTable SalValue SalValue) #hashalw())]
-         (match-char offset
-           (125 #;#\}
-            (values (parse:whitespace (add1 offset)) capture))
-           (_
-            (let*-values [([offset key] (parse:expr offset))
-                          ([offset val] (parse:expr offset))]
-              (when (hash-has-key? capture key)
-                (fail))
-              (loop offset (hash-set capture key val)))))))
-
-     (: parse:set (-> Offset (Values Offset (Setof SalValue))))
-     (define (parse:set offset)
-       (let loop [(offset : Offset (parse:whitespace offset))
-                  (capture (setalw))]
-         (match-char offset
-           (125 #;#\}
-            (values (parse:whitespace (add1 offset)) capture))
-           (_
-            (let-values [([offset val] (parse:expr offset))]
-              (when (set-member? capture val)
-                (fail))
-              (loop offset (set-add capture val)))))))
-
-     (: decimal-digit? (-> Natural Boolean : (Refine (n : Positive-Byte)
-                                               (and (<= 48 n) (< n 58)))))
-     (define (decimal-digit? char)
-       (and (<= 48 char) (< char 58)))
-
-     (: letter? (-> Natural Boolean : (Refine (char : Positive-Byte)
-                                              (or (and (<= #x41 char) (< char #x91))
-                                                  (and (<= #x97 char) (< char #x7B))))))
-     (define (letter? char)
-       (or (and (<= #x41 char) (< char #x91))
-           (and (<= #x97 char) (< char #x7B))))
-
-     (: separator? (-> Natural Boolean #;:
-                       #;(Refine (n : Positive-Byte)
-                                 (or
-                                   (= n #xa)
-                                   (= n #x20)
-                                   (= n #x22)
-                                   (= n #x28)
-                                   (= n #x29)
-                                   (= n #x2c)
-                                   (= n #x3b)
-                                   (= n #x5b)
-                                   (= n #x5d)
-                                   (= n #x7b)
-                                   (= n #x7d)))))
-     (define (separator? n)
-       #;(#\newline #\space #\" #\( #\) #\, #\; #\[ #\] #\{ #\})
-       (or
-         (= n #xa)
-         (= n #x20)
-         (= n #x22)
-         (= n #x28)
-         (= n #x29)
-         (= n #x2c)
-         (= n #x3b)
-         (= n #x5b)
-         (= n #x5d)
-         (= n #x7b)
-         (= n #x7d)))
-
-     (: ascii-digit->natural (-> ((n : Natural))
-                                 #:pre [n] (or (and (<= 48 n) (< n 58))
-                                             (and (<= 65 n) (< n 71))
-                                             (and (<= 97 n) (< n 103)))
-                                 (Refine (out : Byte) (and (<= 0 out) (< out 16)
-                                                        (or (and (<= 48 n) (< n 58)
-                                                                 (= out (- n 48)))
-                                                            (and (<= 65 n) (< n 71)
-                                                                 (= out (- n 55)))
-                                                            (and (<= 97 n) (< n 103)
-                                                                 (= out (- n 87))))))))
-     (define (ascii-digit->natural digit)
-       (cond
-         ((decimal-digit? digit) (- digit 48))
-         ((and (<= 65 digit) (< digit 71)) (- digit 55))
-         ((and (<= 97 digit) (< digit 103)) (- digit 87))))
-
-     (: parse:decimal (-> Offset (Values Offset Exact-Rational)))
-     (define (parse:decimal offset)
-       (: digit-run (-> Offset (Values Offset Exact-Rational)))
-       (define (digit-run offset)
-         (let loop [(offset : Offset offset)
-                    (capture : Exact-Rational 0)]
-           (if (= offset full-length)
-             (values offset capture)
-             (match-char offset
-               ((? decimal-digit? digit)
-                (loop (add1 offset) (+ (* 10 capture) (ascii-digit->natural digit))))
-               (95 #;#\_
-                (loop (add1 offset) capture))
-               ((or 9 10 13 32 34 40 41 44 59 91 93 123 125)
-                #;(#\tab #\newline #\return #\space #\" #\( #\) #\, #\; #\[ #\] #\{ #\})
-                (values (parse:whitespace offset) capture))))))
-       (match-char offset
-         (43 #;#\+
-          (digit-run (add1 offset)))
-         (45 #;#\-
-          (let-values [([offset n] (digit-run (add1 offset)))]
-            (values offset (- n))))
-         (_ (digit-run offset))))
-
-     (: parse:hash (-> Offset (Values Offset SalValue)))
-     (define (parse:hash offset)
-       (match-char offset
-         (123 #;#\{
-           (parse:set (add1 offset)))
-         ((or 43 45 (? decimal-digit?)) #;(#\+ #\- decimal-digit?)
-          (parse:decimal offset))
-         (_ (fail)))) ; TODO
-
-     (: parse:identifier (-> Offset (Values Offset SalSym)))
-     (define (parse:identifier offset)
-       (let loop [(offset : Offset offset)
-                  (name : (TreeListof Byte) (treelist))]
-         (if (= offset full-length)
-           (values offset (sal-sym (sal-str name)))
-           (match-char offset
-             ((? separator?) (values (parse:whitespace offset) (sal-sym (sal-str name))))
-             (#x3a #;#\:
-               (let loop [(offset : Offset (add1 offset))
-                          (names : (TreeListof SalSym)
-                           (treelist (sal-sym (sal-str (treelist #x24)))
-                                     (sal-sym (sal-str name))
-                                     (sal-sym (sal-str (treelist)))))]
-                 (if (= offset full-length)
-                   (values offset (sal-sym names))
-                   (match-char offset
-                     ((? separator?) (values (parse:whitespace offset) (sal-sym names)))
-                     (#x3a #;#\:
-                      (loop (add1 offset) (treelist-add names (sal-sym (sal-str (treelist))))))
-                     (c (loop (add1 offset)
-                              (let* [(last-idx (sub1 (treelist-length names)))
-                                     (name (sal-str-seq (assert
-                                                         (sal-sym-value (treelist-ref names
-                                                                                      last-idx))
-                                                         sal-str?)))]
-                                (treelist-set names last-idx
-                                              (sal-sym (sal-str (treelist-add name c)))))))))))
-             (c (loop (add1 offset) (treelist-add name c)))))))
-
-     (: parse:keyword (-> Offset (Values Offset SalStr)))
-     (define (parse:keyword offset)
-       (let loop [(offset : Offset offset)
-                  (name : (TreeListof Byte) (treelist))]
-         (if (= offset full-length)
-           (values offset (sal-str name))
-           (match-char offset
-             ((? separator?) (values (parse:whitespace offset) (sal-str name)))
-             (c (loop (add1 offset) (treelist-add name c)))))))
-
-     (: parse:string (-> Offset (Values Offset SalStr)))
-     (define (parse:string offset)
-       (let loop [(offset : Offset offset)
-                  (text : (TreeListof Byte) (treelist))]
-         (match-char offset
-           (#x22 #;#\"
-            (values (parse:whitespace (add1 offset)) (sal-str text)))
-           (#x5c #;#\\
-            (let [(next-offset (add1 offset))]
-              (match-char next-offset
-                ((and (or #x22 #x5c) #;(#\" #\\)
-                      c)
-                 (loop (add1 next-offset) (treelist-add text c)))
-                (#x6e #;#\n
-                 (loop (add1 next-offset) (treelist-add text #xa)))
-                (#x72 #;#\r
-                 (loop (add1 next-offset) (treelist-add text #xd)))
-                (#x74 #;#\t
-                 (loop (add1 next-offset) (treelist-add text #x9)))
-                (#x75 #;#\u
-                 (fail)) ; TODO
-                (#x78 #;#\x
-                 (fail)) ; TODO
-                (_ (fail)))))
-           (#xa #;#\newline
-            (fail))
-           (c (loop (add1 offset) (treelist-add text c))))))
-
-     (: parse:expr (-> Offset (Values Offset SalValue)))
-     (define (parse:expr offset)
-       (match-char offset
-         ((or #x27 #x60) #;(#\' #\`)
-          (fail))
-         (91 #;#\[
-           (parse:treelist (add1 offset)))
-         (123 #;#\{
-           (parse:dictionary (add1 offset)))
-         (46 #;#\.
-          (define-values [next-offset value]
-            (parse:expr (parse:whitespace (add1 offset))))
-          (values next-offset (sal-sym value)))
-         (35 #;#\#
-          (parse:hash (add1 offset)))
-         (58 #;#\:
-          (parse:keyword (add1 offset)))
-         (34 #;#\"
-          (parse:string (add1 offset)))
-         ((or 33 36 37 38 42 43 45 47 60 61 62 63 64 95
-              #;(#\! #\$ #\% #\& #\* #\+ #\- #\/ #\< #\= #\> #\? #\@ #\_)
-              (? decimal-digit?)
-              (? letter?))
-          (parse:identifier offset))
+     (define-syntax-rule (match-char skip clauses ...)
+       (match (peek-char in skip)
+         ((? char? (? char-valid? c)) (match c clauses ...))
          (_ (fail))))
 
-     (let-values [([offset value] (parse:expr (parse:whitespace 0)))]
-       (if (= offset full-length)
-         value
-         (fail)))]))
+     (: parse:whitespace (-> Void))
+     (define (parse:whitespace)
+       (: skip-line (-> Void))
+       (define (skip-line)
+         (when (continues?)
+           (match-char 0
+             (#\newline
+              (read-char in)
+              (parse:whitespace))
+             (_
+              (read-char in)
+              (skip-line)))))
+       (when (continues?)
+         (match-char 0
+           ((or #\newline #\space #\,)
+            (read-char in)
+            (parse:whitespace))
+           (#\;
+            (read-char in)
+            (skip-line))
+           (#\#
+            #:do [(define skip (char-utf-8-length #\#))]
+            #:when (continues? skip)
+            (match-char skip
+              (#\;
+                (read-char in)
+                (read-char in)
+                (parse:whitespace)
+                (parse:expr)
+                (parse:whitespace))
+              (#\!
+                (read-char in)
+                (read-char in)
+                (skip-line))
+              (_ (void))))
+           (_ (void)))))
+
+     (: parse:treelist (-> (TreeListof SalValue)))
+     (define (parse:treelist)
+       (let loop [(capture : (TreeListof SalValue) (treelist))]
+         (parse:whitespace)
+         (match-char 0
+           (#\] (read-char in) capture)
+           (_ (loop (treelist-add capture (parse:expr)))))))
+
+     (: parse:dictionary (-> (Immutable-HashTable SalValue SalValue)))
+     (define (parse:dictionary)
+       (let loop [(capture : (Immutable-HashTable SalValue SalValue) #hashalw())]
+         (parse:whitespace)
+         (match-char 0
+           (#\} (read-char in) capture)
+           (_
+            (define key (parse:expr))
+            (parse:whitespace)
+            (define val (parse:expr))
+            (when (hash-has-key? capture key)
+              (fail))
+            (loop (hash-set capture key val))))))
+
+     (: parse:set (-> (Setof SalValue)))
+     (define (parse:set)
+       (let loop [(capture (setalw))]
+         (parse:whitespace)
+         (match-char 0
+           (#\} (read-char in) capture)
+           (_
+            (define val (parse:expr))
+            (when (set-member? capture val)
+              (fail))
+            (loop (set-add capture val))))))
+
+     (: separator? (-> Char Boolean))
+     (define (separator? c)
+       (match c
+         ((or #\newline #\space  #\, #\u22 #\( #\) #\[ #\] #\{ #\} #\;)
+          #t)
+         (_ #f)))
+
+     (: ascii-digit->natural (-> Char (Option (Refine (out : Byte) (< out 16)))))
+     (define (ascii-digit->natural digit)
+       (let [(digit (char->integer digit))
+             (zero #x30 #;(char->integer #\0))
+             (nine #x39 #;(char->integer #\9))
+             (A #x41 #;(char->integer #\A))
+             (F #x46 #;(char->integer #\F))
+             (a #x61 #;(char->integer #\a))
+             (f #x66 #;(char->integer #\f))]
+         (cond
+          ((and (<= zero digit) (<= digit nine)) (- digit zero))
+          ((and (<= A digit) (<= digit F)) (- digit (- A 10)))
+          ((and (<= a digit) (<= digit f)) (- digit (- a 10)))
+          (else #f))))
+
+     (: parse:decimal (-> Exact-Rational))
+     (define (parse:decimal)
+       (: digit-run (-> Exact-Rational))
+       (define (digit-run)
+         (let loop [(capture : Exact-Rational 0)]
+           (if (continues?)
+             (match-char 0
+               ((? char-numeric? digit)
+                (read-char in)
+                (loop (+ (* 10 capture) (assert (ascii-digit->natural digit) fixnum?))))
+               (#\_ (read-char in) (loop capture))
+               ((? separator?) capture))
+             capture)))
+       (match-char 0
+         (#\+ (read-char in) (digit-run))
+         (#\- (read-char in) (- (digit-run)))
+         (_ (digit-run))))
+
+     (: parse:hash (-> SalValue))
+     (define (parse:hash)
+       (match-char 0
+         (#\{ (read-char in) (parse:set))
+         ((or #\+ #\- (? char-numeric?))
+          (parse:decimal))
+         (_ (fail)))) ; TODO
+
+     (: add-char (-> (TreeListof Byte) Char (TreeListof Byte)))
+     (define (add-char tl c)
+       (for/fold [(tl : (TreeListof Byte) tl)]
+                 [(byte : Byte (string->bytes/utf-8 (string c)))]
+         (treelist-add tl byte)))
+
+     (: parse:identifier (-> SalSym))
+     (define (parse:identifier)
+       (let loop [(name : (TreeListof Byte) (treelist))]
+         (if (continues?)
+           (match-char 0
+             ((? separator?) (sal-sym (sal-str name)))
+             (#\:
+              (read-char in)
+              (let loop [(names : (TreeListof SalSym)
+                          (treelist (sal-sym (sal-str (treelist #x24)))
+                                    (sal-sym (sal-str name))
+                                    (sal-sym (sal-str (treelist)))))]
+                (if (continues?)
+                  (match-char 0
+                    ((? separator?) (sal-sym names))
+                    (#\:
+                     (read-char in)
+                     (loop (treelist-add names (sal-sym (sal-str (treelist))))))
+                    (c
+                     (read-char in)
+                     (define last-idx (sub1 (treelist-length names)))
+                     (define name (sal-str-seq (assert
+                                                (sal-sym-value
+                                                 (treelist-ref names last-idx))
+                                                sal-str?)))
+                     (loop (treelist-set names last-idx
+                                         (sal-sym (sal-str (add-char name c)))))))
+                  (sal-sym names))))
+             (c (read-char in) (loop (add-char name c))))
+           (sal-sym (sal-str name)))))
+
+     (: parse:keyword (-> SalStr))
+     (define (parse:keyword)
+       (let loop [(name : (TreeListof Byte) (treelist))]
+         (if (continues?)
+           (match-char 0
+             ((? separator?) (sal-str name))
+             (c (read-char in) (loop (add-char name c))))
+           (sal-str name))))
+
+     (: parse:string (-> SalStr))
+     (define (parse:string)
+       (let loop [(text : (TreeListof Byte) (treelist))]
+         (match-char 0
+           (#\u22 (read-char in) (sal-str text))
+           (#\\
+            (read-char in)
+            (match-char 0
+              ((and (or #\u22 #\\) c) (read-char in) (loop (add-char text c)))
+              (#\n (read-char in) (loop (add-char text #\newline)))
+              (#\r (read-char in) (loop (add-char text #\return)))
+              (#\t (read-char in) (loop (add-char text #\tab)))
+              (#\u (fail)) ; TODO
+              (#\x (fail)) ; TODO
+              (_ (fail))))
+           (#\newline (fail))
+           (c (read-char in) (loop (add-char text c))))))
+
+     (: parse:expr (-> SalValue))
+     (define (parse:expr)
+       (match-char 0
+         (#\[ (read-char in) (parse:treelist))
+         (#\{ (read-char in) (parse:dictionary))
+         (#\. (read-char in) (sal-sym (parse:expr)))
+         (#\# (read-char in) (parse:hash))
+         (#\: (read-char in) (parse:keyword))
+         (#\u22 (read-char in) (parse:string))
+         ((or #\' #\` (? separator?)) (fail))
+         (_ (parse:identifier))))
+
+     (parse:whitespace)
+     (let [(value (parse:expr))]
+       (parse:whitespace)
+       (if (continues?)
+         (fail)
+         value))]))
