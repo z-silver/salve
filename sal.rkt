@@ -2,43 +2,280 @@
 (provide
   (struct-out sal-str)
   (struct-out sal-sym)
+  sal-apply
   sal-eval
   sal-read)
 
-(require racket/treelist racket/match racket/port racket/set)
+(require racket/treelist racket/match racket/port racket/set typed/racket/unsafe)
+
+(unsafe-require/typed racket/base
+  ((apply unsafe-apply) (-> Procedure (Listof Any) AnyValues)))
 
 (require/typed racket/set
-  (setalw (-> (Setof SalValue))))
+  (setalw (-> (Setof Any))))
+
+(require/typed typed/racket/base
+  (#:opaque ProcedureArity procedure-arity?)
+  (procedure-arity (-> Procedure ProcedureArity))
+  (procedure-result-arity (-> Procedure (Option ProcedureArity))))
+
+(require/typed racket/function
+  (arity-includes? (-> ProcedureArity ProcedureArity Boolean)))
 
 (struct exn:fail:sal-failure exn:fail [] #:transparent)
 
-(: fail (All [A] (-> A)))
+(: fail : -> Nothing)
 (define (fail)
   (raise (exn:fail:sal-failure "error: broken assumption" (current-continuation-marks)) #t))
 
-(struct sal-str [(seq : (TreeListof Byte))] #:transparent #:type-name SalStr)
+(struct sal-str [(seq : (TreeListof Byte))] #:transparent)
 
-(struct sal-sym [(value : SalValue)] #:transparent #:type-name SalSym)
+(: bytes->sal-str : Bytes -> sal-str)
+(define (bytes->sal-str bytes)
+  (sal-str (for/fold [(acc : (TreeListof Byte) (treelist))]
+                     [(b : Byte bytes)]
+             (treelist-add acc b))))
 
-(struct sal-word [(input-arity : Exact-Nonnegative-Integer)
-                  (output-arity : Exact-Nonnegative-Integer)]
-  #:transparent #:type-name SalWord)
+(: prop:sal-coerce (Struct-Property (-> Self Natural Natural Any)))
+(: sal-coercible? (-> Any Boolean : (Has-Struct-Property prop:sal-coerce)))
+(: sal-coerce-proc (-> (Has-Struct-Property prop:sal-coerce)
+                       (Some [X] (-> X Natural Natural Any) : #:+ X)))
+(define-values [prop:sal-coerce sal-coercible? sal-coerce-proc]
+  (make-struct-type-property 'sal-coerce))
 
-(struct sal-combiner [(wrap : Exact-Nonnegative-Integer)
-                      (word : SalWord)
-                      (fn : (-> (TreeListof SalValue) (Immutable-HashTable SalValue SalValue) SalValue))]
-  #:transparent #:type-name SalCombiner)
+(: default-coerce-proc (All [X] (-> X Natural Natural Any)))
+(define (default-coerce-proc self given-in given-out)
+  (define in (sal-in-arity self))
+  (define out (sal-out-arity self))
+  (unless (sal-shape-compatible? in out given-in given-out)
+    (fail))
+  self)
 
-(define-type SalValue (U SalStr SalSym SalWord SalCombiner Exact-Rational
-                                (TreeListof SalValue)
-                                (Setof SalValue)
-                                (Immutable-HashTable SalValue SalValue)))
+(: prop:sal-apply (Struct-Property (-> (TreeListof Any) Self (TreeListof Any))))
+(: sal-applicable? (-> Any Boolean : (Has-Struct-Property prop:sal-apply)))
+(: sal-apply-proc (-> (Has-Struct-Property prop:sal-apply)
+                      (Some [X] (-> (TreeListof Any) X (TreeListof Any)) : #:+ X)))
+(define-values [prop:sal-apply sal-applicable? sal-apply-proc]
+  (make-struct-type-property 'sal-apply))
 
-(: sal-eval (-> SalValue (Immutable-HashTable SalValue SalValue) SalValue))
+(struct sal-sym [(value : Any)]
+  #:transparent
+  #:property prop:sal-coerce
+  (lambda [self in out]
+    (match-define (sal-sym value) self)
+    (match (- out in)
+      (1 self)
+      (0 (sal-seq 1 1 (treelist (if (sal-applicable? value)
+                                  (sal-quote value)
+                                  value)
+                                (sal-swap 1 1))
+                  (sal-call 1 1)))
+      (_ (fail)))))
+
+(: check-input : Natural (TreeListof Any) -> Void)
+(define (check-input expected args)
+  (unless (<= expected (treelist-length args))
+    (fail)))
+
+(struct sal-foreign [(in-arity : Natural)
+                     (out-arity : Natural)
+                     (fn : (-> (TreeListof Any) (TreeListof Any)))]
+  #:transparent
+  #:property prop:sal-coerce default-coerce-proc
+  #:property prop:sal-apply
+  (lambda [vals self]
+    (match-define (sal-foreign _ _ fn) self)
+    (fn vals)))
+
+(: make-foreign : Natural Natural Procedure -> (Option sal-foreign))
+(define (make-foreign in-arity out-arity impl)
+  (and (procedure-arity-includes? impl in-arity)
+       (arity-includes? (or (procedure-result-arity impl)
+                            (assert '() procedure-arity?))
+                        (assert out-arity procedure-arity?))
+       (sal-foreign in-arity out-arity
+                    (lambda [vals]
+                      (unless (<= in-arity (treelist-length vals))
+                        (fail))
+                      (define results
+                        (call-with-values (lambda []
+                                            (unsafe-apply impl
+                                                          (treelist->list
+                                                           (treelist-take-right vals in-arity))))
+                                          (inst treelist Any)))
+                      (unless (= out-arity (treelist-length results))
+                        (fail))
+                      (treelist-append (treelist-drop-right vals in-arity) results)))))
+
+(struct sal-id [(arity : Natural)]
+  #:transparent
+  #:property prop:sal-coerce default-coerce-proc
+  #:property prop:sal-apply
+  (lambda [vals self]
+    (check-input (sal-id-arity self) vals)
+    vals))
+
+(struct sal-fail [(in-arity : Natural)
+                  (out-arity : Natural)]
+  #:transparent
+  #:property prop:sal-coerce default-coerce-proc
+  #:property prop:sal-apply (lambda [_vals _self] (fail)))
+
+(struct sal-drop [(arity : Exact-Positive-Integer)]
+  #:transparent
+  #:property prop:sal-coerce default-coerce-proc
+  #:property prop:sal-apply
+  (lambda [vals self]
+    (match-define (sal-drop in) self)
+    (check-input in vals)
+    (treelist-drop-right vals in)))
+
+(struct sal-swap [(left : Exact-Positive-Integer)
+                  (right : Exact-Positive-Integer)]
+  #:transparent
+  #:property prop:sal-coerce default-coerce-proc
+  #:property prop:sal-apply
+  (lambda [vals self]
+    (match-define (sal-swap lhs rhs) self)
+    (define total (+ lhs rhs))
+    (check-input total vals)
+    (define vals-length (treelist-length vals))
+    (treelist-append (treelist-drop-right vals total)
+                     (treelist-take-right vals rhs)
+                     (treelist-sublist vals (- vals-length total) (- vals-length rhs)))))
+
+(struct sal-call [(in-arity : Natural)
+                  (out-arity : Natural)]
+  #:transparent
+  #:property prop:sal-coerce default-coerce-proc
+  #:property prop:sal-apply
+  (lambda [vals self]
+    (match-define (sal-call in out) self)
+    (check-input (add1 in) vals)
+    (sal-apply (treelist-drop-right vals 1)
+               (sal-coerce in out (treelist-last vals)))))
+
+(struct sal-par [(in-arity : Natural)
+                 (out-arity : Natural)
+                 (words : (TreeListof Any))
+                 (maybe-tail : Any)]
+  #:transparent
+  #:property prop:sal-coerce default-coerce-proc
+  #:property prop:sal-apply
+  (lambda [vals self]
+    (match-define (sal-par in out words maybe-tail) self)
+    (check-input in vals)
+    (let loop [(vals : (TreeListof Any) vals)
+               (words : (TreeListof Any) words)
+               (maybe-tail : Any maybe-tail)]
+      (if (treelist-empty? words)
+        (sal-apply vals maybe-tail)
+        (let [(maybe-tail-in : Natural (sal-in-arity maybe-tail))
+              (maybe-tail-out : Natural (sal-out-arity maybe-tail))]
+          (: deep : (TreeListof Any) -> (TreeListof Any))
+          (define (deep vals)
+            (loop vals (treelist-drop-right words 1) (treelist-last words)))
+          (if (< (- maybe-tail-out maybe-tail-in) 0)
+            (let* [(outputs* : (TreeListof Any) (sal-apply vals maybe-tail))
+                   (outputs (treelist-take-right outputs* maybe-tail-out))]
+              (treelist-append
+                (deep (treelist-drop-right outputs* maybe-tail-out))
+                outputs))
+            (let [(inputs : (TreeListof Any) (treelist-take-right vals maybe-tail-in))]
+              (sal-apply
+                (treelist-append (deep (treelist-drop-right vals maybe-tail-in))
+                                 inputs)
+                maybe-tail))))))))
+
+(struct sal-seq [(in-arity : Natural)
+                 (out-arity : Natural)
+                 (words : (TreeListof Any))
+                 (tail : Any)]
+  #:transparent
+  #:property prop:sal-coerce default-coerce-proc
+  #:property prop:sal-apply
+  (lambda [vals self]
+    (match-define (sal-seq in _ words tail) self)
+    (check-input in vals)
+    (sal-apply (for/fold [(vals : (TreeListof Any) vals)]
+                         [(word : Any words)]
+                 (sal-apply vals word))
+      tail)))
+
+(struct sal-multi-word [(primary-in : Natural)
+                        (primary-out : Natural)
+                        (impls : (Immutable-HashTable (Pairof Natural Integer) Any))]
+  #:transparent
+  #:property prop:sal-coerce
+  (lambda [self given-in given-out]
+    (match-define (sal-multi-word _ _ impls) self)
+    (: shape Integer)
+    (define shape (- given-out given-in))
+
+    (sal-coerce given-in given-out
+      (let loop [(given-in : Natural given-in)]
+        (hash-ref impls (cons given-in shape) (if (= given-in 0)
+                                                (fail)
+                                                (lambda [] (loop (sub1 given-in))))))))
+  #:property prop:sal-apply
+  (lambda [vals self]
+    (match-define (sal-multi-word in out _) self)
+    (check-input in vals)
+    (sal-apply vals ((sal-coerce-proc self) self in out))))
+
+(struct sal-combiner [(wrap : Natural)
+                      (word : Any)
+                      (syntax : (-> (TreeListof Any)
+                                    (Immutable-HashTable Any Any)
+                                    Any
+                                    Any))]
+  #:transparent
+  #:property prop:sal-coerce (lambda [self in out] (sal-coerce in out (sal-combiner-word self)))
+  #:property prop:sal-apply (lambda [vals self] (sal-apply vals (sal-combiner-word self))))
+
+(struct sal-quote [(value : (Has-Struct-Property prop:sal-apply))]
+  #:transparent
+  #:property prop:sal-coerce default-coerce-proc
+  #:property prop:sal-apply (lambda [vals self] (treelist-add vals (sal-quote-value self))))
+
+(: sal-shape-compatible? : Natural Natural Natural Natural -> Boolean)
+(define (sal-shape-compatible? lhs-in lhs-out rhs-in rhs-out)
+  (and (<= lhs-in rhs-in)
+       (= (- lhs-out lhs-in) (- rhs-out rhs-in))))
+
+(: sal-apply : (TreeListof Any) Any -> (TreeListof Any))
+(define (sal-apply vals word)
+  (if (sal-applicable? word)
+    ((sal-apply-proc word) vals word)
+    (treelist-add vals word)))
+
+(: sal-in-arity (-> Any Natural))
+(define (sal-in-arity v) ; TODO
+  (fail))
+
+(: sal-out-arity (-> Any Natural))
+(define (sal-out-arity v) ; TODO
+  (fail))
+
+(: sal-coerce (-> Natural Natural Any Any))
+(define (sal-coerce given-in given-out word) ; TODO
+  (cond
+    ((sal-coercible? word)
+     ((sal-coerce-proc word) word given-in given-out))
+    ((and (hash? word) (immutable? word))
+     (match (- given-out given-in)
+       (1 word)
+       (0 (make-foreign 1 1 (lambda [key] (hash-ref word key fail))))
+       (-1 (make-foreign 1 0 (lambda [key] (unless (hash-has-key? word key) (fail)))))
+       (_ (fail))))
+    ((= 1 (- given-out given-in)) word)
+    (else (fail))))
+
+(: sal-eval (-> Any (Immutable-HashTable Any Any) Any))
 (define (sal-eval v env)
-  (let loop : SalValue [(v : SalValue v)
-                        (env : (Immutable-HashTable SalValue SalValue) env)
-                        (n : Exact-Positive-Integer 1)]
+  (let loop : Any [(v : Any v)
+                   (env : (Immutable-HashTable Any Any) env)
+                   (n : Exact-Positive-Integer 1)]
     (define-syntax-rule (maybe-loop expr)
       (if (< 1 n)
         (loop expr env (sub1 n))
@@ -54,27 +291,27 @@
          v
          (match (sal-eval head env)
            [(? sal-str? tag) (sal-sym (treelist-set combination 0 tag))]
-           [(sal-combiner wrap _ impl)
+           [(sal-combiner wrap word impl)
             (define operands (treelist-rest combination))
             (define args
               (if (<= wrap 0)
                 operands
-                (treelist-map operands (lambda [(operand : SalValue)]
+                (treelist-map operands (lambda [(operand : Any)]
                                          (loop operand env wrap)))))
-            (maybe-loop (impl args env))]
+            (maybe-loop (impl args env word))]
            [_ (fail)])))
       ((sal-sym (? hash? (? immutable? dict-template)))
-       (assert ((inst hash-map/copy SalValue SalValue SalValue SalValue)
+       (assert ((inst hash-map/copy Any Any Any Any)
                 dict-template
-                (lambda [(key : SalValue) (value : SalValue)] : (Values SalValue SalValue)
+                (lambda [(key : Any) (value : Any)] : (Values Any Any)
                  (values key (sal-eval value env)))
                 #:kind 'immutable)
                immutable?))
       ((sal-sym _) (fail))
       (self-evaluating self-evaluating))))
 
-(: sal-read (case-> (-> SalValue)
-                    (Input-Port -> SalValue)))
+(: sal-read (case-> (-> Any)
+                    (Input-Port -> Any)))
 (define sal-read
   (case-lambda
     [[] (sal-read (current-input-port))]
@@ -139,17 +376,17 @@
               (_ (void))))
            (_ (void)))))
 
-     (: parse:treelist (-> (TreeListof SalValue)))
+     (: parse:treelist (-> (TreeListof Any)))
      (define (parse:treelist)
-       (let loop [(capture : (TreeListof SalValue) (treelist))]
+       (let loop [(capture : (TreeListof Any) (treelist))]
          (parse:whitespace)
          (match-char 0
            (#\] (read-char in) capture)
            (_ (loop (treelist-add capture (parse:expr)))))))
 
-     (: parse:dictionary (-> (Immutable-HashTable SalValue SalValue)))
+     (: parse:dictionary (-> (Immutable-HashTable Any Any)))
      (define (parse:dictionary)
-       (let loop [(capture : (Immutable-HashTable SalValue SalValue) #hashalw())]
+       (let loop [(capture : (Immutable-HashTable Any Any) #hashalw())]
          (parse:whitespace)
          (match-char 0
            (#\} (read-char in) capture)
@@ -161,7 +398,7 @@
               (fail))
             (loop (hash-set capture key val))))))
 
-     (: parse:set (-> (Setof SalValue)))
+     (: parse:set (-> (Setof Any)))
      (define (parse:set)
        (let loop [(capture (setalw))]
          (parse:whitespace)
@@ -213,7 +450,7 @@
          (#\- (read-char in) (- (digit-run)))
          (_ (digit-run))))
 
-     (: parse:hash (-> SalValue))
+     (: parse:hash (-> Any))
      (define (parse:hash)
        (match-char 0
          (#\{ (read-char in) (parse:set))
@@ -227,7 +464,7 @@
                  [(byte : Byte (string->bytes/utf-8 (string c)))]
          (treelist-add tl byte)))
 
-     (: parse:identifier (-> SalSym))
+     (: parse:identifier (-> sal-sym))
      (define (parse:identifier)
        (let loop [(name : (TreeListof Byte) (treelist))]
          (if (continues?)
@@ -235,7 +472,7 @@
              ((? separator?) (sal-sym (sal-str name)))
              (#\:
               (read-char in)
-              (let loop [(names : (TreeListof SalSym)
+              (let loop [(names : (TreeListof sal-sym)
                           (treelist (sal-sym (sal-str (treelist #x24)))
                                     (sal-sym (sal-str name))
                                     (sal-sym (sal-str (treelist)))))]
@@ -248,17 +485,17 @@
                     (c
                      (read-char in)
                      (define last-idx (sub1 (treelist-length names)))
-                     (define name (sal-str-seq (assert
-                                                (sal-sym-value
-                                                 (treelist-ref names last-idx))
-                                                sal-str?)))
+                     (define name : (TreeListof Byte)
+                       (sal-str-seq (assert
+                                     (sal-sym-value (treelist-ref names last-idx))
+                                     sal-str?)))
                      (loop (treelist-set names last-idx
                                          (sal-sym (sal-str (add-char name c)))))))
                   (sal-sym names))))
              (c (read-char in) (loop (add-char name c))))
            (sal-sym (sal-str name)))))
 
-     (: parse:keyword (-> SalStr))
+     (: parse:keyword (-> sal-str))
      (define (parse:keyword)
        (let loop [(name : (TreeListof Byte) (treelist))]
          (if (continues?)
@@ -267,7 +504,7 @@
              (c (read-char in) (loop (add-char name c))))
            (sal-str name))))
 
-     (: parse:string (-> SalStr))
+     (: parse:string (-> sal-str))
      (define (parse:string)
        (let loop [(text : (TreeListof Byte) (treelist))]
          (match-char 0
@@ -285,7 +522,7 @@
            (#\newline (fail))
            (c (read-char in) (loop (add-char text c))))))
 
-     (: parse:expr (-> SalValue))
+     (: parse:expr (-> Any))
      (define (parse:expr)
        (match-char 0
          (#\[ (read-char in) (parse:treelist))
