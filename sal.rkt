@@ -28,6 +28,11 @@
 (define (fail)
   (raise (exn:fail:sal-failure "error: broken assumption" (current-continuation-marks)) #t))
 
+(define-syntax-rule (assume tests ...)
+  (if (and tests ...)
+    (void)
+    (fail)))
+
 (struct sal-str [(seq : (TreeListof Byte))] #:transparent)
 
 (: bytes->sal-str : Bytes -> sal-str)
@@ -47,8 +52,7 @@
 (define (default-coerce-proc self given-in given-out)
   (define in (sal-in-arity self))
   (define out (sal-out-arity self))
-  (unless (sal-shape-compatible? in out given-in given-out)
-    (fail))
+  (assume (sal-shape-compatible? in out given-in given-out))
   self)
 
 (: prop:sal-apply (Struct-Property (-> (TreeListof Any) Self (TreeListof Any))))
@@ -74,8 +78,7 @@
 
 (: check-input : Natural (TreeListof Any) -> Void)
 (define (check-input expected args)
-  (unless (<= expected (treelist-length args))
-    (fail)))
+  (assume (<= expected (treelist-length args))))
 
 (struct sal-foreign [(in-arity : Natural)
                      (out-arity : Natural)
@@ -95,16 +98,14 @@
                         (assert out-arity procedure-arity?))
        (sal-foreign in-arity out-arity
                     (lambda [vals]
-                      (unless (<= in-arity (treelist-length vals))
-                        (fail))
+                      (assume (<= in-arity (treelist-length vals)))
                       (define results
-                        (call-with-values (lambda []
-                                            (unsafe-apply impl
-                                                          (treelist->list
-                                                           (treelist-take-right vals in-arity))))
-                                          (inst treelist Any)))
-                      (unless (= out-arity (treelist-length results))
-                        (fail))
+                        (call-with-values
+                          (lambda []
+                            (unsafe-apply impl
+                              (treelist->list (treelist-take-right vals in-arity))))
+                          (inst treelist Any)))
+                      (assume (= out-arity (treelist-length results)))
                       (treelist-append (treelist-drop-right vals in-arity) results)))))
 
 (struct sal-id [(arity : Natural)]
@@ -214,9 +215,9 @@
 
     (sal-coerce given-in given-out
       (let loop [(given-in : Natural given-in)]
-        (hash-ref impls (cons given-in shape) (if (= given-in 0)
-                                                (fail)
-                                                (lambda [] (loop (sub1 given-in))))))))
+        (hash-ref impls (cons given-in shape) (lambda []
+                                                (assume (< 0 given-in))
+                                                (loop (sub1 given-in)))))))
   #:property prop:sal-apply
   (lambda [vals self]
     (match-define (sal-multi-word in out _) self)
@@ -257,6 +258,18 @@
 (define (sal-out-arity v) ; TODO
   (fail))
 
+(: normalize-idx : Integer (TreeListof Any) -> Natural)
+(define (normalize-idx idx tl)
+  (: count Natural)
+  (define count (treelist-length tl))
+  (if (<= 0 idx)
+    (begin
+      (assume (< idx count))
+      idx)
+    (let [(r (+ idx count))]
+      (assume (<= 0 r))
+      r)))
+
 (: sal-coerce (-> Natural Natural Any Any))
 (define (sal-coerce given-in given-out word) ; TODO
   (cond
@@ -265,8 +278,33 @@
     ((and (hash? word) (immutable? word))
      (match (- given-out given-in)
        (1 word)
-       (0 (make-foreign 1 1 (lambda [key] (hash-ref word key fail))))
-       (-1 (make-foreign 1 0 (lambda [key] (unless (hash-has-key? word key) (fail)))))
+       (0 #:when (< 0 given-in)
+         (make-foreign 1 1 (lambda [key] (hash-ref word key fail))))
+       (-1 #:when (< 0 given-in)
+         (make-foreign 1 0 (lambda [key]
+                             (assume (hash-has-key? word key))
+                             (values))))
+       (_ (fail))))
+    ((set? word)
+     (match (- given-out given-in)
+       (1 word)
+       (0 #:when (< 0 given-in)
+         (make-foreign 1 1 (lambda [val]
+                             (assume (set-member? word val))
+                             val)))
+       (-1 #:when (< 0 given-in)
+         (make-foreign 1 0 (lambda [val]
+                             (assume (set-member? word val))
+                             (values))))
+       (_ (fail))))
+    ((treelist? word)
+     (define count (treelist-length word))
+     (match (- given-out given-in)
+       (1 word)
+       (0 #:when (< 0 given-in)
+         (make-foreign 1 1 (lambda [idx] (treelist-ref word (normalize-idx idx word)))))
+       (-1 #:when (< 0 given-in)
+         (make-foreign 1 0 (lambda [idx] (normalize-idx idx word) (values))))
        (_ (fail))))
     ((= 1 (- given-out given-in)) word)
     (else (fail))))
@@ -284,8 +322,7 @@
       ((sal-sym (? sal-str? name))
        (maybe-loop (hash-ref env name)))
       ((sal-sym (? treelist? combination))
-       (when (treelist-empty? combination)
-         (fail))
+       (assume (not (treelist-empty? combination)))
        (define head (treelist-first combination))
        (if (sal-str? head)
          v
@@ -296,8 +333,7 @@
             (define args
               (if (<= wrap 0)
                 operands
-                (treelist-map operands (lambda [(operand : Any)]
-                                         (loop operand env wrap)))))
+                (treelist-map operands (lambda [operand] (loop operand env wrap)))))
             (maybe-loop (impl args env word))]
            [_ (fail)])))
       ((sal-sym (? hash? (? immutable? dict-template)))
@@ -335,9 +371,9 @@
               (not (char=? #\ufffd c)))))
 
      (define-syntax-rule (match-char skip clauses ...)
-       (match (peek-char in skip)
-         ((? char? (? char-valid? c)) (match c clauses ...))
-         (_ (fail))))
+       (let [(c (peek-char in skip))]
+         (assume (and (char? c) (char-valid? c)))
+         (match c clauses ...)))
 
      (: parse:whitespace (-> Void))
      (define (parse:whitespace)
@@ -394,8 +430,7 @@
             (define key (parse:expr))
             (parse:whitespace)
             (define val (parse:expr))
-            (when (hash-has-key? capture key)
-              (fail))
+            (assume (hash-has-key? capture key))
             (loop (hash-set capture key val))))))
 
      (: parse:set (-> (Setof Any)))
@@ -406,8 +441,7 @@
            (#\} (read-char in) capture)
            (_
             (define val (parse:expr))
-            (when (set-member? capture val)
-              (fail))
+            (assume (set-member? capture val))
             (loop (set-add capture val))))))
 
      (: separator? (-> Char Boolean))
