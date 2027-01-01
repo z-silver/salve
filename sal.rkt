@@ -14,6 +14,10 @@
 (require/typed racket/set
   (setalw (-> (Setof Any))))
 
+(require/typed racket/base
+  (make-immutable-hashalw (-> (Listof (Pairof sal-str Any)) (Immutable-HashTable sal-str Any)))
+  (equal-always? (-> Any Any Boolean)))
+
 (require/typed typed/racket/base
   (#:opaque ProcedureArity procedure-arity?)
   (procedure-arity (-> Procedure ProcedureArity))
@@ -50,8 +54,7 @@
 
 (: default-coerce-proc (All [X] (-> X Natural Natural Any)))
 (define (default-coerce-proc self given-in given-out)
-  (define in (sal-in-arity self))
-  (define out (sal-out-arity self))
+  (define-values [in out] (sal-arity self))
   (assume (sal-shape-compatible? in out given-in given-out))
   self)
 
@@ -61,6 +64,13 @@
                       (Some [X] (-> (TreeListof Any) X (TreeListof Any)) : #:+ X)))
 (define-values [prop:sal-apply sal-applicable? sal-apply-proc]
   (make-struct-type-property 'sal-apply))
+
+(: prop:sal-arity (Struct-Property (-> Self (Values Natural Natural))))
+(: sal-custom-arity? (-> Any Boolean : (Has-Struct-Property prop:sal-arity)))
+(: sal-arity-proc (-> (Has-Struct-Property prop:sal-arity)
+                      (Some [X] (-> X (Values Natural Natural)) : #:+ X)))
+(define-values [prop:sal-arity sal-custom-arity? sal-arity-proc]
+  (make-struct-type-property 'sal-arity))
 
 (struct sal-sym [(value : Any)]
   #:transparent
@@ -86,6 +96,9 @@
                      (fn : (-> (TreeListof Any) (TreeListof Any)))]
   #:transparent
   #:property prop:sal-coerce default-coerce-proc
+  #:property prop:sal-arity
+  (lambda [self]
+    (values (sal-foreign-in-arity self) (sal-foreign-out-arity self)))
   #:property prop:sal-apply
   (lambda [vals self]
     (match-define (sal-foreign _ _ fn) self)
@@ -112,6 +125,10 @@
 (struct sal-id [(arity : Natural)]
   #:transparent
   #:property prop:sal-coerce default-coerce-proc
+  #:property prop:sal-arity
+  (lambda [self]
+    (define arity (sal-id-arity self))
+    (values arity arity))
   #:property prop:sal-apply
   (lambda [vals self]
     (check-input (sal-id-arity self) vals)
@@ -121,11 +138,17 @@
                   (out-arity : Natural)]
   #:transparent
   #:property prop:sal-coerce default-coerce-proc
+  #:property prop:sal-arity
+  (lambda [self]
+    (values (sal-fail-in-arity self) (sal-fail-out-arity self)))
   #:property prop:sal-apply (lambda [_vals _self] (fail)))
 
 (struct sal-drop [(arity : Exact-Positive-Integer)]
   #:transparent
   #:property prop:sal-coerce default-coerce-proc
+  #:property prop:sal-arity
+  (lambda [self]
+    (values (sal-drop-arity self) 0))
   #:property prop:sal-apply
   (lambda [vals self]
     (match-define (sal-drop in) self)
@@ -136,6 +159,10 @@
                   (right : Exact-Positive-Integer)]
   #:transparent
   #:property prop:sal-coerce default-coerce-proc
+  #:property prop:sal-arity
+  (lambda [self]
+    (define arity (+ (sal-swap-left self) (sal-swap-right self)))
+    (values arity arity))
   #:property prop:sal-apply
   (lambda [vals self]
     (match-define (sal-swap lhs rhs) self)
@@ -150,12 +177,15 @@
                   (out-arity : Natural)]
   #:transparent
   #:property prop:sal-coerce default-coerce-proc
+  #:property prop:sal-arity
+  (lambda [self]
+    (values (add1 (sal-call-in-arity self)) (sal-call-out-arity self)))
   #:property prop:sal-apply
   (lambda [vals self]
     (match-define (sal-call in out) self)
     (check-input (add1 in) vals)
     (sal-apply (treelist-drop-right vals 1)
-               (sal-coerce in out (treelist-last vals)))))
+               (sal-coerce (treelist-last vals) in out))))
 
 (struct sal-par [(in-arity : Natural)
                  (out-arity : Natural)
@@ -163,6 +193,9 @@
                  (maybe-tail : Any)]
   #:transparent
   #:property prop:sal-coerce default-coerce-proc
+  #:property prop:sal-arity
+  (lambda [self]
+    (values (sal-par-in-arity self) (sal-par-out-arity self)))
   #:property prop:sal-apply
   (lambda [vals self]
     (match-define (sal-par in out words maybe-tail) self)
@@ -172,8 +205,7 @@
                (maybe-tail : Any maybe-tail)]
       (if (treelist-empty? words)
         (sal-apply vals maybe-tail)
-        (let [(maybe-tail-in : Natural (sal-in-arity maybe-tail))
-              (maybe-tail-out : Natural (sal-out-arity maybe-tail))]
+        (let-values [([maybe-tail-in maybe-tail-out ] (sal-arity maybe-tail))]
           (: deep : (TreeListof Any) -> (TreeListof Any))
           (define (deep vals)
             (loop vals (treelist-drop-right words 1) (treelist-last words)))
@@ -195,6 +227,9 @@
                  (tail : Any)]
   #:transparent
   #:property prop:sal-coerce default-coerce-proc
+  #:property prop:sal-arity
+  (lambda [self]
+    (values (sal-seq-in-arity self) (sal-seq-out-arity self)))
   #:property prop:sal-apply
   (lambda [vals self]
     (match-define (sal-seq in _ words tail) self)
@@ -212,6 +247,9 @@
                 (else : Any)]
   #:transparent
   #:property prop:sal-coerce default-coerce-proc
+  #:property prop:sal-arity
+  (lambda [self]
+    (values (sal-if-in-arity self) (sal-if-out-arity self)))
   #:property prop:sal-apply
   (lambda [vals self]
     (match-define (sal-if in _ drop test then else) self)
@@ -234,11 +272,15 @@
     (: shape Integer)
     (define shape (- given-out given-in))
 
-    (sal-coerce given-in given-out
+    (sal-coerce
       (let loop [(given-in : Natural given-in)]
         (hash-ref impls (cons given-in shape) (lambda []
                                                 (assume (<= 1 given-in))
-                                                (loop (sub1 given-in)))))))
+                                                (loop (sub1 given-in)))))
+      given-in given-out))
+  #:property prop:sal-arity
+  (lambda [self]
+    (values (sal-multi-word-primary-in self) (sal-multi-word-primary-out self)))
   #:property prop:sal-apply
   (lambda [vals self]
     (match-define (sal-multi-word in out _) self)
@@ -252,7 +294,8 @@
                                     Any
                                     Any))]
   #:transparent
-  #:property prop:sal-coerce (lambda [self in out] (sal-coerce in out (sal-combiner-word self)))
+  #:property prop:sal-coerce (lambda [self in out] (sal-coerce (sal-combiner-word self) in out))
+  #:property prop:sal-arity (lambda [self] (sal-arity (sal-combiner-word self)))
   #:property prop:sal-apply (lambda [vals self] (sal-apply vals (sal-combiner-word self))))
 
 (struct sal-quote [(value : (Has-Struct-Property prop:sal-apply))]
@@ -271,13 +314,11 @@
     ((sal-apply-proc word) vals word)
     (treelist-add vals word)))
 
-(: sal-in-arity (-> Any Natural))
-(define (sal-in-arity v) ; TODO
-  (fail))
-
-(: sal-out-arity (-> Any Natural))
-(define (sal-out-arity v) ; TODO
-  (fail))
+(: sal-arity : Any -> (Values Natural Natural))
+(define (sal-arity word)
+  (if (sal-custom-arity? word)
+    ((sal-arity-proc word) word)
+    (values 0 1)))
 
 (: normalize-idx : Integer (TreeListof Any) -> Natural)
 (define (normalize-idx idx tl)
@@ -291,8 +332,8 @@
       (assume (<= 0 r))
       r)))
 
-(: sal-coerce (-> Natural Natural Any Any))
-(define (sal-coerce given-in given-out word) ; TODO
+(: sal-coerce (-> Any Natural Natural Any))
+(define (sal-coerce word given-in given-out)
   (cond
     ((sal-coercible? word)
      ((sal-coerce-proc word) word given-in given-out))
