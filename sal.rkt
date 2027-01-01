@@ -2,6 +2,7 @@
 (provide
   (struct-out sal-str)
   (struct-out sal-sym)
+  sal-initial-environment
   sal-apply
   sal-eval
   sal-read)
@@ -9,13 +10,13 @@
 (require racket/treelist racket/match racket/port racket/set typed/racket/unsafe)
 
 (unsafe-require/typed racket/base
-  ((apply unsafe-apply) (-> Procedure (Listof Any) AnyValues)))
+  ((apply unsafe-apply) (-> Procedure (Listof Any) AnyValues))
+  (make-immutable-hashalw (-> (Listof (Pairof Any Any)) (Immutable-HashTable Any Any))))
 
 (require/typed racket/set
   (setalw (-> (Setof Any))))
 
 (require/typed racket/base
-  (make-immutable-hashalw (-> (Listof (Pairof sal-str Any)) (Immutable-HashTable sal-str Any)))
   (equal-always? (-> Any Any Boolean)))
 
 (require/typed typed/racket/base
@@ -104,23 +105,19 @@
     (match-define (sal-foreign _ _ fn) self)
     (fn vals)))
 
-(: make-foreign : Natural Natural Procedure -> (Option sal-foreign))
+(: make-foreign : Natural Natural Procedure -> sal-foreign)
 (define (make-foreign in-arity out-arity impl)
-  (and (procedure-arity-includes? impl in-arity)
-       (arity-includes? (or (procedure-result-arity impl)
-                            (assert '() procedure-arity?))
-                        (assert out-arity procedure-arity?))
-       (sal-foreign in-arity out-arity
-                    (lambda [vals]
-                      (assume (<= in-arity (treelist-length vals)))
-                      (define results
-                        (call-with-values
-                          (lambda []
-                            (unsafe-apply impl
-                              (treelist->list (treelist-take-right vals in-arity))))
-                          (inst treelist Any)))
-                      (assume (= out-arity (treelist-length results)))
-                      (treelist-append (treelist-drop-right vals in-arity) results)))))
+  (sal-foreign in-arity out-arity
+    (lambda [vals]
+      (assume (<= in-arity (treelist-length vals)))
+      (define results
+        (call-with-values
+          (lambda []
+            (unsafe-apply impl
+              (treelist->list (treelist-take-right vals in-arity))))
+          (inst treelist Any)))
+      (assume (= out-arity (treelist-length results)))
+      (treelist-append (treelist-drop-right vals in-arity) results))))
 
 (struct sal-id [(arity : Natural)]
   #:transparent
@@ -221,6 +218,24 @@
                                  inputs)
                 maybe-tail))))))))
 
+(: make-sal-par : (TreeListof Any) -> Any)
+(define (make-sal-par words)
+  (match (treelist-length words)
+    (0 (sal-combiner 1 (sal-id 0) default-combiner-syntax))
+    (1 (treelist-last words))
+    (_ (sal-combiner 1
+         (call-with-values
+           (lambda []
+             (define-values [in out]
+               (for/fold [(in : Natural 0)
+                          (out : Natural 0)]
+                         [(word : Any words)]
+                 (define-values [next-in next-out] (sal-arity word))
+                 (values (+ in next-in) (+ out next-out))))
+             (values in out (treelist-drop-right words 1) (treelist-last words)))
+           sal-par)
+         default-combiner-syntax))))
+
 (struct sal-seq [(in-arity : Natural)
                  (out-arity : Natural)
                  (words : (TreeListof Any))
@@ -238,6 +253,24 @@
                          [(word : Any words)]
                  (sal-apply vals word))
       tail)))
+
+(: make-sal-seq : (TreeListof Any) -> Any)
+(define (make-sal-seq words)
+  (match (treelist-length words)
+    (0 (sal-combiner 1 (sal-id 0) default-combiner-syntax))
+    (1 (treelist-last words))
+    (_ (sal-combiner 1
+         (call-with-values
+           (lambda []
+             (define-values [in out]
+               (for/fold [(in : Natural 0)
+                          (out : Natural 0)]
+                         [(word : Any words)]
+                 (define-values [next-in next-out] (sal-arity word))
+                 (arity-compose in out next-in next-out)))
+             (values in out (treelist-drop-right words 1) (treelist-last words)))
+           sal-seq)
+         default-combiner-syntax))))
 
 (struct sal-if [(in-arity : Natural)
                 (out-arity : Natural)
@@ -636,3 +669,75 @@
        (if (continues?)
          (fail)
          value))]))
+
+(: arity-compose : Natural Natural Natural Natural -> (Values Natural Natural))
+(define (arity-compose lin lout rin rout)
+  (define relative-shift (- lout rin))
+  (values (max lin (- lin relative-shift))
+          (max rout (+ rout relative-shift))))
+
+(: make-if : Any Any Any -> Any)
+(define (make-if test then else)
+  (define-values [succ-in succ-out]
+    (let-values [([test-in test-out] (sal-arity test))
+                 ([then-in then-out] (sal-arity then))]
+      (arity-compose test-in test-out then-in then-out)))
+  (define-values [else-in else-out] (sal-arity else))
+  (define succ-shift (- succ-out succ-in))
+  (define else-shift (- else-out else-in))
+  (define discards (- else-shift succ-shift))
+  (assume (<= 0 discards))
+  (sal-if (max succ-in (+ else-in discards))
+          (max succ-out else-out)
+          discards test then else))
+
+(: default-combiner-syntax :
+   (TreeListof Any) (Immutable-HashTable Any Any) Any -> Any)
+(define (default-combiner-syntax args _ word)
+  (treelist-last (sal-apply args (sal-coerce word (treelist-length args) 1))))
+
+(: combiner-with-body-syntax :
+   (TreeListof Any) (Immutable-HashTable Any Any) Any -> Any)
+(define (combiner-with-body-syntax args _ word)
+  (define-values [in out] (sal-arity word))
+  (assume (<= 1 in) (= 1 out))
+  (define before-body (sub1 in))
+  (treelist-last (sal-apply (treelist-add (treelist-take args before-body)
+                                          (treelist-drop args before-body))
+                            word)))
+
+(: sal-initial-environment (Immutable-HashTable Any Any))
+(define sal-initial-environment
+  (make-immutable-hashalw
+    (list
+      (cons (bytes->sal-str #"_")
+        (sal-combiner 1 (sal-id 1)
+          (lambda [args _env _word]
+            (match (treelist-length args)
+              (0 (make-foreign 1 1 sal-id))
+              (1
+               (define arg (treelist-last args))
+               (assume (exact-nonnegative-integer? arg))
+               (sal-id arg))
+              (_ (fail))))))
+      (cons (bytes->sal-str #">")
+        (sal-combiner 1 (make-foreign 1 1 make-sal-seq) combiner-with-body-syntax))
+      (cons (bytes->sal-str #"==")
+        (sal-combiner 1 (make-foreign 1 1 make-sal-par) combiner-with-body-syntax))
+      (cons (bytes->sal-str #"eval")
+        (sal-combiner 1 (make-foreign 2 1 sal-eval) default-combiner-syntax))
+      (cons (bytes->sal-str #"arity") (make-foreign 1 2 sal-arity))
+      (cons (bytes->sal-str #"call")
+        (sal-combiner 1 (make-foreign 2 1 sal-call) default-combiner-syntax))
+      (cons (bytes->sal-str #"if")
+        (sal-combiner 1 (make-foreign 3 1 make-if)
+          (lambda [args _env _word]
+            (define arg-count (treelist-length args))
+            (assume (<= 3 arg-count) (odd? arg-count))
+            (let loop [(args (treelist-drop-right args 1))
+                       (else (treelist-last args))]
+              (if (treelist-empty? args)
+                else
+                (let [(then (treelist-last args))
+                      (test (treelist-ref args (- arg-count 2)))]
+                  (loop (treelist-drop-right args 2) (make-if test then else)))))))))))
