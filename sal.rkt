@@ -69,11 +69,12 @@
     (match-define (sal-sym value) self)
     (match (- out in)
       (1 self)
-      (0 (sal-seq 1 1 (treelist (if (sal-applicable? value)
-                                  (sal-quote value)
-                                  value)
-                                (sal-swap 1 1))
-                  (sal-call 1 1)))
+      (0 #:when (<= 1 in)
+        (sal-seq 1 1 (treelist (if (sal-applicable? value)
+                                 (sal-quote value)
+                                 value)
+                               (sal-swap 1 1))
+          (sal-call 1 1)))
       (_ (fail)))))
 
 (: check-input : Natural (TreeListof Any) -> Void)
@@ -236,7 +237,7 @@
     (sal-coerce given-in given-out
       (let loop [(given-in : Natural given-in)]
         (hash-ref impls (cons given-in shape) (lambda []
-                                                (assume (< 0 given-in))
+                                                (assume (<= 1 given-in))
                                                 (loop (sub1 given-in)))))))
   #:property prop:sal-apply
   (lambda [vals self]
@@ -298,9 +299,9 @@
     ((and (hash? word) (immutable? word))
      (match (- given-out given-in)
        (1 word)
-       (0 #:when (< 0 given-in)
+       (0 #:when (<= 1 given-in)
          (make-foreign 1 1 (lambda [key] (hash-ref word key fail))))
-       (-1 #:when (< 0 given-in)
+       (-1 #:when (<= 1 given-in)
          (make-foreign 1 0 (lambda [key]
                              (assume (hash-has-key? word key))
                              (values))))
@@ -308,11 +309,11 @@
     ((set? word)
      (match (- given-out given-in)
        (1 word)
-       (0 #:when (< 0 given-in)
+       (0 #:when (<= 1 given-in)
          (make-foreign 1 1 (lambda [val]
                              (assume (set-member? word val))
                              val)))
-       (-1 #:when (< 0 given-in)
+       (-1 #:when (<= 1 given-in)
          (make-foreign 1 0 (lambda [val]
                              (assume (set-member? word val))
                              (values))))
@@ -321,9 +322,9 @@
      (define count (treelist-length word))
      (match (- given-out given-in)
        (1 word)
-       (0 #:when (< 0 given-in)
+       (0 #:when (<= 1 given-in)
          (make-foreign 1 1 (lambda [idx] (treelist-ref word (normalize-idx idx word)))))
-       (-1 #:when (< 0 given-in)
+       (-1 #:when (<= 1 given-in)
          (make-foreign 1 0 (lambda [idx] (normalize-idx idx word) (values))))
        (_ (fail))))
     ((= 1 (- given-out given-in)) word)
