@@ -203,6 +203,26 @@
                  (sal-apply vals word))
       tail)))
 
+(struct sal-if [(in-arity : Natural)
+                (out-arity : Natural)
+                (drop : Natural)
+                (test : Any)
+                (then : Any)
+                (else : Any)]
+  #:transparent
+  #:property prop:sal-coerce default-coerce-proc
+  #:property prop:sal-apply
+  (lambda [vals self]
+    (match-define (sal-if in _ drop test then else) self)
+    (check-input in vals)
+    (define after-drop (treelist-drop-right vals drop))
+    (call-with-values
+      (lambda []
+        (with-handlers [(exn:fail:sal-failure?
+                          (lambda [_] (values after-drop else)))]
+          (values (sal-apply vals test) then)))
+      sal-apply)))
+
 (struct sal-multi-word [(primary-in : Natural)
                         (primary-out : Natural)
                         (impls : (Immutable-HashTable (Pairof Natural Integer) Any))]
