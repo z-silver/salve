@@ -336,7 +336,7 @@
                    (env : (Immutable-HashTable Any Any) env)
                    (n : Exact-Positive-Integer 1)]
     (define-syntax-rule (maybe-loop expr)
-      (if (< 1 n)
+      (if (<= 2 n)
         (loop expr env (sub1 n))
         expr))
     (match v
