@@ -5,7 +5,8 @@
   sal-initial-environment
   sal-apply
   sal-eval
-  sal-read)
+  sal-read
+  sal-read-file)
 
 (require racket/treelist racket/match racket/port racket/set typed/racket/unsafe)
 
@@ -441,234 +442,271 @@
       ((sal-sym _) (fail))
       (self-evaluating self-evaluating))))
 
+(: continues? (case-> (-> Input-Port Boolean)
+                      (-> Input-Port Natural Boolean)))
+(define continues? (case-lambda
+                     ([in] (continues? in 0))
+                     ([in n] (not (eof-object? (peek-char in n))))))
+
+(: char-valid? (-> Char Boolean))
+(define (char-valid? c)
+  (if (char-iso-control? c)
+    (char=? #\newline c)
+    (char<? c #\rubout)
+    ;; TODO: Unicode
+    #;
+    (and (not (char=? #\u2028 c))
+         (not (char=? #\u2029 c))
+         (not (char=? #\ufeff c))
+         (not (char=? #\ufffd c)))))
+
+(define-syntax-rule (match-char in skip clauses ...)
+  (let [(c (peek-char in skip))]
+    (assume (and (char? c) (char-valid? c)))
+    (match c clauses ...)))
+
+(: parse:whitespace (-> Input-Port Void))
+(define (parse:whitespace in)
+  (: skip-line (-> Void))
+  (define (skip-line)
+    (when (continues? in)
+      (match-char in 0
+        (#\newline
+         (read-char in)
+         (parse:whitespace in))
+        (_
+         (read-char in)
+         (skip-line)))))
+  (when (continues? in)
+    (match-char in 0
+      ((or #\newline #\space #\,)
+       (read-char in)
+       (parse:whitespace in))
+      (#\;
+       (read-char in)
+       (skip-line))
+      (#\#
+       #:do [(define skip (char-utf-8-length #\#))]
+       #:when (continues? in skip)
+       (match-char in skip
+         (#\;
+           (read-char in)
+           (read-char in)
+           (parse:whitespace in)
+           (parse:expr in)
+           (parse:whitespace in))
+         (#\!
+           (read-char in)
+           (read-char in)
+           (skip-line))
+         (_ (void))))
+      (_ (void)))))
+
+(: parse:treelist (-> Input-Port (TreeListof Any)))
+(define (parse:treelist in)
+  (let loop [(capture : (TreeListof Any) (treelist))]
+    (parse:whitespace in)
+    (match-char in 0
+      (#\] (read-char in) capture)
+      (_ (loop (treelist-add capture (parse:expr in)))))))
+
+(: parse:dictionary (-> Input-Port (Immutable-HashTable Any Any)))
+(define (parse:dictionary in)
+  (let loop [(capture : (Immutable-HashTable Any Any) #hashalw())]
+    (parse:whitespace in)
+    (match-char in 0
+      (#\} (read-char in) capture)
+      (_
+       (define key (parse:expr in))
+       (parse:whitespace in)
+       (define val (parse:expr in))
+       (assume (not (hash-has-key? capture key)))
+       (loop (hash-set capture key val))))))
+
+(: parse:set (-> Input-Port (Setof Any)))
+(define (parse:set in)
+  (let loop [(capture (setalw))]
+    (parse:whitespace in)
+    (match-char in 0
+      (#\} (read-char in) capture)
+      (_
+       (define val (parse:expr in))
+       (assume (not (set-member? capture val)))
+       (loop (set-add capture val))))))
+
+(: separator? (-> Char Boolean))
+(define (separator? c)
+  (match c
+    ((or #\newline #\space  #\, #\u22 #\( #\) #\[ #\] #\{ #\} #\;)
+     #t)
+    (_ #f)))
+
+(: ascii-digit->natural (-> Char (Option (Refine (out : Byte) (< out 16)))))
+(define (ascii-digit->natural digit)
+  (let [(digit (char->integer digit))
+        (zero #x30 #;(char->integer #\0))
+        (nine #x39 #;(char->integer #\9))
+        (A #x41 #;(char->integer #\A))
+        (F #x46 #;(char->integer #\F))
+        (a #x61 #;(char->integer #\a))
+        (f #x66 #;(char->integer #\f))]
+    (cond
+     ((and (<= zero digit) (<= digit nine)) (- digit zero))
+     ((and (<= A digit) (<= digit F)) (- digit (- A 10)))
+     ((and (<= a digit) (<= digit f)) (- digit (- a 10)))
+     (else #f))))
+
+(: parse:number (-> Input-Port Exact-Rational))
+(define (parse:number in)
+  (: decimal (-> Exact-Rational))
+  (define (decimal)
+    (let loop [(capture : Exact-Rational 0)]
+      (if (continues? in)
+        (match-char in 0
+          (#\_ (read-char in) (loop capture))
+          ((? separator?) capture)
+          (digit*
+           (read-char in)
+           (define digit (ascii-digit->natural digit*))
+           (assume digit (< digit 10))
+           (loop (+ (* 10 capture) digit))))
+        capture)))
+  (: power-of-two (-> Natural Natural))
+  (define (power-of-two n)
+    (let loop [(capture : Natural 0)]
+      (if (continues? in)
+        (match-char in 0
+          (#\_ (read-char in) (loop capture))
+          ((? separator?) capture)
+          (digit*
+           (read-char in)
+           (define digit (ascii-digit->natural digit*))
+           (assume digit (< digit (arithmetic-shift 1 n)))
+           (loop (bitwise-ior (arithmetic-shift capture n) digit))))
+        capture)))
+  (match-char in 0
+    (#\+ (read-char in) (decimal))
+    (#\- (read-char in) (- (decimal)))
+    (#\d (read-char in) (match-char in 0
+                          (#\+ (read-char in) (decimal))
+                          (#\- (read-char in) (- (decimal)))
+                          (_ (decimal))))
+    (#\x (read-char in) (match-char in 0
+                          (#\+ (read-char in) (power-of-two 4))
+                          (#\- (read-char in) (- (power-of-two 4)))
+                          (_ (power-of-two 4))))
+    (#\o (read-char in) (match-char in 0
+                          (#\+ (read-char in) (power-of-two 3))
+                          (#\- (read-char in) (- (power-of-two 3)))
+                          (_ (power-of-two 3))))
+    (#\b (read-char in) (match-char in 0
+                          (#\+ (read-char in) (power-of-two 1))
+                          (#\- (read-char in) (- (power-of-two 1)))
+                          (_ (power-of-two 1))))
+    (_ (decimal))))
+
+(: parse:hash (-> Input-Port Any))
+(define (parse:hash in)
+  (match-char in 0
+    (#\{ (read-char in) (parse:set in))
+    ((or #\+ #\- #\d #\b #\x #\o (? char-numeric?))
+     (parse:number in))
+    (_ (fail)))) ; TODO
+
+(: add-char (-> (TreeListof Byte) Char (TreeListof Byte)))
+(define (add-char tl c)
+  (for/fold [(tl : (TreeListof Byte) tl)]
+            [(byte : Byte (string->bytes/utf-8 (string c)))]
+    (treelist-add tl byte)))
+
+(: parse:identifier (-> Input-Port sal-sym))
+(define (parse:identifier in)
+  (let loop [(name : (TreeListof Byte) (treelist))]
+    (if (continues? in)
+      (match-char in 0
+        ((? separator?) (sal-sym (sal-str name)))
+        (#\:
+         (read-char in)
+         (let loop [(names : (TreeListof sal-sym)
+                     (treelist (sal-sym (bytes->sal-str #"$:"))
+                               (sal-sym (sal-str name))
+                               (sal-sym (sal-str (treelist)))))]
+           (if (continues? in)
+             (match-char in 0
+               ((? separator?) (sal-sym names))
+               (#\:
+                (read-char in)
+                (loop (treelist-add names (sal-sym (sal-str (treelist))))))
+               (c
+                (read-char in)
+                (define last-idx (sub1 (treelist-length names)))
+                (define name : (TreeListof Byte)
+                  (sal-str-seq (assert
+                                (sal-sym-value (treelist-ref names last-idx))
+                                sal-str?)))
+                (loop (treelist-set names last-idx
+                                    (sal-sym (sal-str (add-char name c)))))))
+             (sal-sym names))))
+        (c (read-char in) (loop (add-char name c))))
+      (sal-sym (sal-str name)))))
+
+(: parse:keyword (-> Input-Port sal-str))
+(define (parse:keyword in)
+  (let loop [(name : (TreeListof Byte) (treelist))]
+    (if (continues? in)
+      (match-char in 0
+        ((? separator?) (sal-str name))
+        (c (read-char in) (loop (add-char name c))))
+      (sal-str name))))
+
+(: parse:string (-> Input-Port sal-str))
+(define (parse:string in)
+  (let loop [(text : (TreeListof Byte) (treelist))]
+    (match-char in 0
+      (#\u22 (read-char in) (sal-str text))
+      (#\\
+       (read-char in)
+       (match-char in 0
+         ((and (or #\u22 #\\) c) (read-char in) (loop (add-char text c)))
+         (#\n (read-char in) (loop (add-char text #\newline)))
+         (#\r (read-char in) (loop (add-char text #\return)))
+         (#\t (read-char in) (loop (add-char text #\tab)))
+         (#\u (fail)) ; TODO
+         (#\x (fail)) ; TODO
+         (_ (fail))))
+      (#\newline (fail))
+      (c (read-char in) (loop (add-char text c))))))
+
+(: parse:expr (-> Input-Port Any))
+(define (parse:expr in)
+  (match-char in 0
+    (#\[ (read-char in) (parse:treelist in))
+    (#\{ (read-char in) (parse:dictionary in))
+    (#\. (read-char in) (sal-sym (parse:expr in)))
+    (#\# (read-char in) (parse:hash in))
+    (#\: (read-char in) (parse:keyword in))
+    (#\u22 (read-char in) (parse:string in))
+    ((or #\' #\` (? separator?)) (fail))
+    (_ (parse:identifier in))))
+
 (: sal-read (case-> (-> Any)
                     (Input-Port -> Any)))
 (define sal-read
   (case-lambda
     [[] (sal-read (current-input-port))]
-    [[in]
-     (: continues? (case-> (-> Boolean)
-                           (Natural -> Boolean)))
-     (define continues? (case-lambda
-                         ([] (continues? 0))
-                         ([n] (not (eof-object? (peek-char in n))))))
+    [[in] (parse:whitespace in) (parse:expr in)]))
 
-     (: char-valid? (-> Char Boolean))
-     (define (char-valid? c)
-       (if (char-iso-control? c)
-         (char=? #\newline c)
-         (char<? c #\rubout)
-         ;; TODO: Unicode
-         #;
-         (and (not (char=? #\u2028 c))
-              (not (char=? #\u2029 c))
-              (not (char=? #\ufeff c))
-              (not (char=? #\ufffd c)))))
-
-     (define-syntax-rule (match-char skip clauses ...)
-       (let [(c (peek-char in skip))]
-         (assume (and (char? c) (char-valid? c)))
-         (match c clauses ...)))
-
-     (: parse:whitespace (-> Void))
-     (define (parse:whitespace)
-       (: skip-line (-> Void))
-       (define (skip-line)
-         (when (continues?)
-           (match-char 0
-             (#\newline
-              (read-char in)
-              (parse:whitespace))
-             (_
-              (read-char in)
-              (skip-line)))))
-       (when (continues?)
-         (match-char 0
-           ((or #\newline #\space #\,)
-            (read-char in)
-            (parse:whitespace))
-           (#\;
-            (read-char in)
-            (skip-line))
-           (#\#
-            #:do [(define skip (char-utf-8-length #\#))]
-            #:when (continues? skip)
-            (match-char skip
-              (#\;
-                (read-char in)
-                (read-char in)
-                (parse:whitespace)
-                (parse:expr)
-                (parse:whitespace))
-              (#\!
-                (read-char in)
-                (read-char in)
-                (skip-line))
-              (_ (void))))
-           (_ (void)))))
-
-     (: parse:treelist (-> (TreeListof Any)))
-     (define (parse:treelist)
-       (let loop [(capture : (TreeListof Any) (treelist))]
-         (parse:whitespace)
-         (match-char 0
-           (#\] (read-char in) capture)
-           (_ (loop (treelist-add capture (parse:expr)))))))
-
-     (: parse:dictionary (-> (Immutable-HashTable Any Any)))
-     (define (parse:dictionary)
-       (let loop [(capture : (Immutable-HashTable Any Any) #hashalw())]
-         (parse:whitespace)
-         (match-char 0
-           (#\} (read-char in) capture)
-           (_
-            (define key (parse:expr))
-            (parse:whitespace)
-            (define val (parse:expr))
-            (assume (hash-has-key? capture key))
-            (loop (hash-set capture key val))))))
-
-     (: parse:set (-> (Setof Any)))
-     (define (parse:set)
-       (let loop [(capture (setalw))]
-         (parse:whitespace)
-         (match-char 0
-           (#\} (read-char in) capture)
-           (_
-            (define val (parse:expr))
-            (assume (set-member? capture val))
-            (loop (set-add capture val))))))
-
-     (: separator? (-> Char Boolean))
-     (define (separator? c)
-       (match c
-         ((or #\newline #\space  #\, #\u22 #\( #\) #\[ #\] #\{ #\} #\;)
-          #t)
-         (_ #f)))
-
-     (: ascii-digit->natural (-> Char (Option (Refine (out : Byte) (< out 16)))))
-     (define (ascii-digit->natural digit)
-       (let [(digit (char->integer digit))
-             (zero #x30 #;(char->integer #\0))
-             (nine #x39 #;(char->integer #\9))
-             (A #x41 #;(char->integer #\A))
-             (F #x46 #;(char->integer #\F))
-             (a #x61 #;(char->integer #\a))
-             (f #x66 #;(char->integer #\f))]
-         (cond
-          ((and (<= zero digit) (<= digit nine)) (- digit zero))
-          ((and (<= A digit) (<= digit F)) (- digit (- A 10)))
-          ((and (<= a digit) (<= digit f)) (- digit (- a 10)))
-          (else #f))))
-
-     (: parse:decimal (-> Exact-Rational))
-     (define (parse:decimal)
-       (: digit-run (-> Exact-Rational))
-       (define (digit-run)
-         (let loop [(capture : Exact-Rational 0)]
-           (if (continues?)
-             (match-char 0
-               ((? char-numeric? digit)
-                (read-char in)
-                (loop (+ (* 10 capture) (assert (ascii-digit->natural digit) fixnum?))))
-               (#\_ (read-char in) (loop capture))
-               ((? separator?) capture))
-             capture)))
-       (match-char 0
-         (#\+ (read-char in) (digit-run))
-         (#\- (read-char in) (- (digit-run)))
-         (_ (digit-run))))
-
-     (: parse:hash (-> Any))
-     (define (parse:hash)
-       (match-char 0
-         (#\{ (read-char in) (parse:set))
-         ((or #\+ #\- (? char-numeric?))
-          (parse:decimal))
-         (_ (fail)))) ; TODO
-
-     (: add-char (-> (TreeListof Byte) Char (TreeListof Byte)))
-     (define (add-char tl c)
-       (for/fold [(tl : (TreeListof Byte) tl)]
-                 [(byte : Byte (string->bytes/utf-8 (string c)))]
-         (treelist-add tl byte)))
-
-     (: parse:identifier (-> sal-sym))
-     (define (parse:identifier)
-       (let loop [(name : (TreeListof Byte) (treelist))]
-         (if (continues?)
-           (match-char 0
-             ((? separator?) (sal-sym (sal-str name)))
-             (#\:
-              (read-char in)
-              (let loop [(names : (TreeListof sal-sym)
-                          (treelist (sal-sym (sal-str (treelist #x24)))
-                                    (sal-sym (sal-str name))
-                                    (sal-sym (sal-str (treelist)))))]
-                (if (continues?)
-                  (match-char 0
-                    ((? separator?) (sal-sym names))
-                    (#\:
-                     (read-char in)
-                     (loop (treelist-add names (sal-sym (sal-str (treelist))))))
-                    (c
-                     (read-char in)
-                     (define last-idx (sub1 (treelist-length names)))
-                     (define name : (TreeListof Byte)
-                       (sal-str-seq (assert
-                                     (sal-sym-value (treelist-ref names last-idx))
-                                     sal-str?)))
-                     (loop (treelist-set names last-idx
-                                         (sal-sym (sal-str (add-char name c)))))))
-                  (sal-sym names))))
-             (c (read-char in) (loop (add-char name c))))
-           (sal-sym (sal-str name)))))
-
-     (: parse:keyword (-> sal-str))
-     (define (parse:keyword)
-       (let loop [(name : (TreeListof Byte) (treelist))]
-         (if (continues?)
-           (match-char 0
-             ((? separator?) (sal-str name))
-             (c (read-char in) (loop (add-char name c))))
-           (sal-str name))))
-
-     (: parse:string (-> sal-str))
-     (define (parse:string)
-       (let loop [(text : (TreeListof Byte) (treelist))]
-         (match-char 0
-           (#\u22 (read-char in) (sal-str text))
-           (#\\
-            (read-char in)
-            (match-char 0
-              ((and (or #\u22 #\\) c) (read-char in) (loop (add-char text c)))
-              (#\n (read-char in) (loop (add-char text #\newline)))
-              (#\r (read-char in) (loop (add-char text #\return)))
-              (#\t (read-char in) (loop (add-char text #\tab)))
-              (#\u (fail)) ; TODO
-              (#\x (fail)) ; TODO
-              (_ (fail))))
-           (#\newline (fail))
-           (c (read-char in) (loop (add-char text c))))))
-
-     (: parse:expr (-> Any))
-     (define (parse:expr)
-       (match-char 0
-         (#\[ (read-char in) (parse:treelist))
-         (#\{ (read-char in) (parse:dictionary))
-         (#\. (read-char in) (sal-sym (parse:expr)))
-         (#\# (read-char in) (parse:hash))
-         (#\: (read-char in) (parse:keyword))
-         (#\u22 (read-char in) (parse:string))
-         ((or #\' #\` (? separator?)) (fail))
-         (_ (parse:identifier))))
-
-     (parse:whitespace)
-     (let [(value (parse:expr))]
-       (parse:whitespace)
-       (if (continues?)
-         (fail)
-         value))]))
+(: sal-read-file (case-> (-> (TreeListof Any))
+                         (-> Input-Port (TreeListof Any))))
+(define sal-read-file
+  (case-lambda
+    ([] (sal-read-file (current-input-port)))
+    ([in]
+     (let loop [(acc ((inst treelist Any)))]
+       (parse:whitespace in)
+       (if (continues? in)
+         (loop (treelist-add acc (parse:expr in)))
+         acc)))))
 
 (: arity-compose : Natural Natural Natural Natural -> (Values Natural Natural))
 (define (arity-compose lin lout rin rout)
